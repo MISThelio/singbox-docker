@@ -73,7 +73,7 @@ sudo SCRIPT_URL=https://raw.githubusercontent.com/MISThelio/singbox-docker/main/
 ## 升级已有安装
 
 运行 `sb`，选择 `更新管理 -> 更新脚本自身`，然后退出菜单并重新执行 `sb`。
-当前版本在主菜单显示 `脚本版本：2026.12.15.1`。更新脚本本身不会更新镜像、启用共享入口或重启节点。
+当前版本在主菜单显示 `脚本版本：2026.12.15.2`。更新脚本本身不会更新镜像、启用共享入口或重启节点。
 
 sing-box 容器日志默认限制为 `10m x 3`（可用 `SINGBOX_LOG_MAX_SIZE` / `SINGBOX_LOG_MAX_FILE` 覆盖）。
 已有安装执行 `系统优化 -> 限制 sing-box 容器日志大小`，确认后用当前镜像重建容器，节点会断开几秒；
@@ -273,6 +273,25 @@ Nginx 透传未启用 PROXY protocol，因此 sing-box 的共享 TCP 入站看�
 脚本会拒绝操作，要求先把相关续期迁移到其他可用 webroot 或 DNS 验证。
 
 本地回归使用模拟 Certbot CLI 验证失败恢复，不连接真实 CA；实际服务器执行迁移时仍须通过公开 HTTP-01 测试续期。
+
+### 自定义站点与 proxy_protocol
+
+网关配置每次都由脚本按 `.shared-443` 重新生成。手写的站点不要直接改 `gateway/nginx.conf`，
+放到 `gateway/custom/` 下，脚本只引用、不改写这些文件：
+
+- `custom/map.d/*.conf`：SNI 分流表条目，例如 ` site.example.com 127.0.0.1:25865;`
+- `custom/stream.d/*.conf`：额外的 stream server
+- `custom/http.d/*.conf`：http 块内的 server、map、log_format 等
+
+在 `.shared-443` 中设置 `"proxy_protocol": true` 后，443 入口发送 PROXY 协议头，http 块自动生成
+`set_real_ip_from 127.0.0.1` 和 `real_ip_header proxy_protocol`（自定义文件里不要重复写）。
+sing-box 不接收 PROXY 协议，因此每个共享 TCP 节点和默认握手目标都经过本机中转端口：
+需同时写入 `default_relay_port`，已有节点写入 `domains.<域名>.relay_port`；之后新加的节点会自动分配。
+缺少中转端口时脚本拒绝生成配置，不会写入半成品。自定义站点的 server 需监听 `ssl proxy_protocol`。
+
+`custom/` 中的证书目录和续期钩子由你自己维护；脚本只同步 `.shared-443` 里登记的域名证书，
+不会删除 `gateway/certs/` 下的其他目录。卸载会删除整个 `/opt/sing-box`，包括 `custom/`。
+`tests/nginx-normalize.py` 可把配置的 include 展开、去注释并排序，用于对比迁移前后的配置。
 
 ## SOCKS5 出口
 

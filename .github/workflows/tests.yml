@@ -22,7 +22,8 @@ jobs:
           bash tests/certificate-migration.sh
           bash tests/menu-interactions.sh
           bash tests/socks-egress.sh
-          shellcheck -S error singbox-docker.sh tests/regression.sh tests/docker-lifecycle.sh tests/shared443.sh tests/gateway-lifecycle.sh tests/certificate-migration.sh tests/menu-interactions.sh tests/socks-egress.sh tests/socks-live.sh
+          bash tests/gateway-render.sh
+          shellcheck -S error singbox-docker.sh tests/regression.sh tests/docker-lifecycle.sh tests/shared443.sh tests/gateway-lifecycle.sh tests/certificate-migration.sh tests/menu-interactions.sh tests/socks-egress.sh tests/socks-live.sh tests/gateway-render.sh
       - name: Test real shared HTTPS, Reality, AnyTLS and Hysteria2
         run: |
           docker build -f tests/Dockerfile.shared -t local/sb-shared-tests .

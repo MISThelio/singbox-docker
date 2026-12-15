@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 umask 077
-SCRIPT_VERSION="2026.12.15.1"
+SCRIPT_VERSION="2026.12.15.2"
 
 SING_BOX_VERSION="${SING_BOX_VERSION:-latest}"
 SING_BOX_IMAGE="${SING_BOX_IMAGE:-ghcr.io/sagernet/sing-box:${SING_BOX_VERSION}}"
@@ -837,7 +837,7 @@ allocate_private_port(){
     port=$((20000 + RANDOM % 20000))
     if port_used "$port" tcp || port_used "$port" udp; then continue; fi
     if [ -f "$CONFIG_DIR/.shared-443" ] && jq -e --argjson p "$port" \
-      '.tls_port == $p or any(.domains[]; .backend_port == $p)' "$CONFIG_DIR/.shared-443" >/dev/null; then continue; fi
+      '.tls_port == $p or .default_relay_port == $p or any(.domains[]; .backend_port == $p or .relay_port == $p)' "$CONFIG_DIR/.shared-443" >/dev/null; then continue; fi
     printf '%s' "$port"
     return 0
   done
@@ -915,28 +915,60 @@ gateway_certificate(){
   validate_certificate "$domain" "$cert_dir/cert.pem" "$cert_dir/private.key"
 }
 
+# Optional state keys (all absent = original behaviour):
+#   proxy_protocol: true        443 sends PROXY protocol; each target gets a local relay that strips it
+#   default_relay_port: N       relay in front of tls_port (Reality fallback and managed websites)
+#   domains[d].relay_port: N    relay in front of a vless/anytls backend_port
+# Hand-written sites go to gateway/custom/{stream.d,map.d,http.d}/*.conf; the script never writes there.
+gateway_valid_port(){
+  [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
+}
+
 gateway_render(){
-  local state="$CONFIG_DIR/.shared-443" output="$1" tls_port domain kind port upstream
+  local state="$CONFIG_DIR/.shared-443" output="$1" tls_port domain kind port relay upstream pp default_relay relays=""
+  local custom=/etc/sb-gateway/custom
   jq -e '.version == 1 and (.tls_port | type == "number") and (.domains | type == "object")' "$state" >/dev/null || return 1
   tls_port=$(jq -r '.tls_port' "$state")
-  [[ "$tls_port" =~ ^[0-9]+$ ]] && [ "$tls_port" -ge 1024 ] && [ "$tls_port" -le 65535 ] || return 1
+  gateway_valid_port "$tls_port" || return 1
+  pp=$(jq -r 'if .proxy_protocol == true then "on" else "off" end' "$state") || return 1
+  if [ "$pp" = on ]; then
+    default_relay=$(jq -r '.default_relay_port // empty' "$state")
+    gateway_valid_port "$default_relay" || { red "已启用 proxy_protocol，但缺少有效的 default_relay_port" >&2; return 1; }
+    relays=$(printf ' server { listen 127.0.0.1:%s proxy_protocol; proxy_connect_timeout 5s; proxy_timeout 1h; proxy_pass 127.0.0.1:%s; }' "$default_relay" "$tls_port")
+  fi
   {
     if [ "$(jq -r '.dynamic_stream' "$state")" = true ]; then echo 'load_module /usr/lib/nginx/modules/ngx_stream_module.so;'; fi
     printf 'worker_processes auto;\nerror_log /dev/stderr warn;\npid /tmp/nginx.pid;\nworker_rlimit_nofile 65535;\nevents { worker_connections 16384; }\n'
-    printf 'stream {\n log_format ingress "$remote_addr $ssl_preread_server_name $status $bytes_sent $bytes_received $session_time";\n access_log /dev/stdout ingress;\n map $ssl_preread_server_name $destination {\n default 127.0.0.1:%s;\n' "$tls_port"
-    while IFS=$'\t' read -r domain kind port; do
+    printf 'stream {\n log_format ingress "$remote_addr $ssl_preread_server_name $status $bytes_sent $bytes_received $session_time";\n access_log /dev/stdout ingress;\n map $ssl_preread_server_name $destination {\n default 127.0.0.1:%s;\n' \
+      "$(if [ "$pp" = on ]; then echo "$default_relay"; else echo "$tls_port"; fi)"
+    while IFS=$'\t' read -r domain kind port relay; do
       valid_domain "$domain" || return 1
       case "$kind" in
         vless|anytls)
-          [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] || return 1
-          printf ' %s 127.0.0.1:%s;\n' "$domain" "$port" ;;
+          gateway_valid_port "$port" || return 1
+          if [ "$pp" = on ]; then
+            gateway_valid_port "$relay" || { red "已启用 proxy_protocol，但 $domain 缺少有效的 relay_port" >&2; return 1; }
+            printf ' %s 127.0.0.1:%s;\n' "$domain" "$relay"
+            relays+=$(printf '\n server { listen 127.0.0.1:%s proxy_protocol; proxy_connect_timeout 5s; proxy_timeout 1h; proxy_pass 127.0.0.1:%s; }' "$relay" "$port")
+          else
+            printf ' %s 127.0.0.1:%s;\n' "$domain" "$port"
+          fi ;;
         hysteria2|website) : ;;
         *) return 1 ;;
       esac
-    done < <(jq -r '.domains | to_entries | sort_by(.key)[] | [.key,.value.kind,(.value.backend_port // 0)] | @tsv' "$state")
-    printf ' }\n server { listen 443; listen [::]:443; ssl_preread on; proxy_connect_timeout 5s; proxy_timeout 1h; proxy_pass $destination; }\n}\n'
-    printf 'http {\n access_log off;\n server_tokens off;\n client_max_body_size 64m;\n map $http_upgrade $upgrade_connection { default upgrade; "" close; }\n'
-    printf ' server { listen 80; listen [::]:80; server_name _; location /.well-known/acme-challenge/ { root /etc/sb-gateway/acme; } location / { return 404; } }\n'
+    done < <(jq -r '.domains | to_entries | sort_by(.key)[] | [.key,.value.kind,(.value.backend_port // 0),(.value.relay_port // 0)] | @tsv' "$state")
+    printf ' include %s/map.d/*.conf;\n }\n' "$custom"
+    if [ "$pp" = on ]; then
+      printf ' server { listen 443; listen [::]:443; ssl_preread on; proxy_protocol on; proxy_connect_timeout 5s; proxy_timeout 1h; proxy_pass $destination; }\n%s\n' "$relays"
+    else
+      printf ' server { listen 443; listen [::]:443; ssl_preread on; proxy_connect_timeout 5s; proxy_timeout 1h; proxy_pass $destination; }\n'
+    fi
+    printf ' include %s/stream.d/*.conf;\n}\n' "$custom"
+    printf 'http {\n'
+    if [ "$pp" = on ]; then printf ' set_real_ip_from 127.0.0.1;\n real_ip_header proxy_protocol;\n'; fi
+    printf ' include %s/http.d/*.conf;\n' "$custom"
+    printf ' access_log off;\n server_tokens off;\n client_max_body_size 64m;\n map $http_upgrade $upgrade_connection { default upgrade; "" close; }\n'
+    printf ' server { listen 80 default_server; listen [::]:80 default_server; server_name _; location /.well-known/acme-challenge/ { root /etc/sb-gateway/acme; } location / { return 404; } }\n'
     printf ' server { listen 127.0.0.1:%s ssl default_server; ssl_reject_handshake on; }\n' "$tls_port"
     while IFS=$'\t' read -r domain upstream; do
       valid_domain "$domain" || return 1
@@ -966,6 +998,7 @@ gateway_apply(){
   local state="$CONFIG_DIR/.shared-443" image tmp id
   [ -f "$state" ] || return 0
   image=$(jq -er '.nginx_image' "$state") || return 1
+  mkdir -p "$CONFIG_DIR/gateway/custom/stream.d" "$CONFIG_DIR/gateway/custom/map.d" "$CONFIG_DIR/gateway/custom/http.d" || return 1
   tmp=$(mktemp "$CONFIG_DIR/gateway/.nginx.XXXXXX") || return 1
   gateway_render "$tmp" || { rm -f "$tmp"; return 1; }
   docker run --rm --entrypoint nginx -v "$CONFIG_DIR/gateway:/etc/sb-gateway:ro" \
@@ -1091,7 +1124,7 @@ shared_cleanup(){
 }
 
 shared_add_node(){
-  local kind="$1" domain="$2" state="$CONFIG_DIR/.shared-443" backend tag password="" uuid="" short_id="" key_output private_key="" public_key="" tls_port inbound tmp uri password_uri existing_kind
+  local kind="$1" domain="$2" state="$CONFIG_DIR/.shared-443" backend relay tag password="" uuid="" short_id="" key_output private_key="" public_key="" tls_port inbound tmp uri password_uri existing_kind
   valid_domain "$domain" || { red "域名格式无效，请填写小写完整域名，不含协议和端口"; return 1; }
   gateway_initialize || return 1
   existing_kind=$(jq -r --arg d "$domain" '.domains[$d].kind // empty' "$state") || return 1
@@ -1102,6 +1135,12 @@ shared_add_node(){
     red "443/UDP 已被占用；请复用现有 Hy2 入站，或留空域名使用其他 UDP 端口。"; return 1
   fi
   if [ "$kind" = hysteria2 ]; then backend=443; else backend=$(allocate_private_port) || return 1; fi
+  relay=0
+  if [ "$kind" != hysteria2 ] && jq -e '.proxy_protocol == true' "$state" >/dev/null; then
+    relay=$(allocate_private_port) || return 1
+    [ "$relay" != "$backend" ] || relay=$(allocate_private_port) || return 1
+    [ "$relay" != "$backend" ] || { red "未找到空闲中转端口"; return 1; }
+  fi
   tag="$kind-$backend"
   read -rp "节点标签 [默认 $tag]: " tmp
   tag=${tmp:-$tag}
@@ -1133,8 +1172,8 @@ shared_add_node(){
         if $type == "vless" then {reality:{enabled:true,handshake:{server:"127.0.0.1",server_port:$tls_port},private_key:$private_key,short_id:[$sid]}}
         else {certificate_path:("/etc/sing-box/gateway/certs/"+$domain+"/cert.pem"),key_path:("/etc/sing-box/gateway/certs/"+$domain+"/private.key")} end)}') || return 1
   tmp=$(mktemp "$CONFIG_DIR/.gateway-state.XXXXXX") || return 1
-  jq --arg domain "$domain" --arg kind "$kind" --arg tag "$tag" --arg cert "$GW_SOURCE_CERT" --arg key "$GW_SOURCE_KEY" --argjson port "$backend" \
-    '.domains[$domain]=((.domains[$domain] // {}) + {kind:$kind,tag:$tag,backend_port:$port,source_cert:$cert,source_key:$key})' "$state" > "$tmp" || return 1
+  jq --arg domain "$domain" --arg kind "$kind" --arg tag "$tag" --arg cert "$GW_SOURCE_CERT" --arg key "$GW_SOURCE_KEY" --argjson port "$backend" --argjson relay "$relay" \
+    '.domains[$domain]=((.domains[$domain] // {}) + {kind:$kind,tag:$tag,backend_port:$port,source_cert:$cert,source_key:$key} + (if $relay > 0 then {relay_port:$relay} else {} end))' "$state" > "$tmp" || return 1
   mv "$tmp" "$state" || return 1
   add_inbound "$inbound" || return 1
   gateway_apply || return 1
@@ -2252,7 +2291,7 @@ shared_delete_node(){
   tmp=$(mktemp "$CONFIG_DIR/.gateway-state.XXXXXX") || return 1
   jq --arg tag "$tag" '.domains |= with_entries(
     if .value.tag == $tag then
-      if .value.website_upstream then .value |= (del(.tag,.backend_port) | .kind = "website") else empty end
+      if .value.website_upstream then .value |= (del(.tag,.backend_port,.relay_port) | .kind = "website") else empty end
     else . end)' "$state" > "$tmp" || return 1
   mv "$tmp" "$state" || return 1
   gateway_apply || return 1
