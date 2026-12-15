@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 umask 077
-SCRIPT_VERSION="2026.11.06.10"
+SCRIPT_VERSION="2026.12.15.1"
 
 SING_BOX_VERSION="${SING_BOX_VERSION:-latest}"
 SING_BOX_IMAGE="${SING_BOX_IMAGE:-ghcr.io/sagernet/sing-box:${SING_BOX_VERSION}}"
@@ -1965,6 +1965,220 @@ EOFINFO
   print_created_node "$tag"
 }
 
+socks_uri_parse(){
+  python3 -c '
+import base64, ipaddress, json, re, sys, urllib.parse
+try:
+    text = sys.stdin.read().strip()
+    u = urllib.parse.urlsplit(text)
+    if u.scheme not in ("socks", "socks5") or u.path not in ("", "/") or u.query:
+        raise ValueError()
+    host, port = u.hostname, u.port
+    if not host or not port or not 1 <= port <= 65535 or any(c.isspace() for c in host):
+        raise ValueError()
+    try: ipaddress.ip_address(host)
+    except ValueError:
+        host = host.encode("idna").decode("ascii")
+        if len(host) > 253 or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", s) for s in host.rstrip(".").split(".")):
+            raise ValueError()
+    username = password = ""
+    if u.username is not None:
+        if u.password is not None:
+            username, password = urllib.parse.unquote(u.username), urllib.parse.unquote(u.password)
+        else:
+            raw = urllib.parse.unquote(u.username)
+            decoded = base64.b64decode(raw + "=" * (-len(raw) % 4), altchars=b"-_", validate=True).decode("utf-8")
+            username, password = decoded.split(":", 1)
+        if not username: raise ValueError()
+    for value in (username, password):
+        if len(value.encode("utf-8")) > 255 or any(c in value for c in "\x00\r\n"):
+            raise ValueError()
+    result = dict(type="socks", server=host, server_port=port, version="5")
+    if username: result.update(username=username, password=password)
+    print(json.dumps(result))
+except Exception:
+    print("SOCKS5 链接无效，请检查地址、端口和认证格式（未显示凭据）", file=sys.stderr)
+    sys.exit(1)
+'
+}
+
+# Managed routes are exact single-inbound rules; never rewrite user-authored routing rules.
+socks_config(){
+  if [ "$1" = prune ] && ! jq -e 'any(.outbounds[]?; .type == "socks" and ((.tag // "") | startswith("sb-socks-")))' "$CONFIG_FILE" >/dev/null; then
+    cat "$CONFIG_FILE"
+    return
+  fi
+  python3 - "$CONFIG_FILE" "$@" <<'PYSOCKS'
+import json, re, sys
+try:
+    path, action, *args = sys.argv[1:]
+    with open(path) as f: original = f.read()
+    config = json.loads(original)
+    outbounds = config.get("outbounds", [])
+    managed = {o.get("tag") for o in outbounds if o.get("type") == "socks" and str(o.get("tag", "")).startswith("sb-socks-")}
+    route = config.get("route") or {}
+    rules = route.get("rules", [])
+    def owned(r):
+        return (set(r) == {"inbound", "action", "outbound"} and r.get("action") == "route" and
+                r.get("outbound") in managed and isinstance(r.get("inbound"), list) and len(r["inbound"]) == 1)
+    def update_rules(value):
+        route["rules"] = value
+        config["route"] = route
+    def references(value, tag):
+        if isinstance(value, dict): return any(references(v, tag) for v in value.values())
+        if isinstance(value, list): return any(references(v, tag) for v in value)
+        return value == tag
+    if action == "view":
+        for o in outbounds:
+            if o.get("tag") not in managed: continue
+            tags = [r["inbound"][0] for r in rules if owned(r) and r["outbound"] == o["tag"]]
+            print("%s | %s:%s | %s | 入站：%s" % (o["tag"], o["server"], o["server_port"],
+                  "仅 TCP" if o.get("network") == "tcp" else "TCP+UDP", ", ".join(tags) or "未绑定"))
+        if not managed: print("尚未导入 SOCKS5 出口")
+        sys.exit(0)
+    if action == "import":
+        tag, source, network = args
+        if not re.fullmatch(r"sb-socks-[A-Za-z0-9][A-Za-z0-9._-]{0,63}", tag) or any(o.get("tag") == tag for o in outbounds):
+            raise ValueError("出口标签无效或已存在")
+        with open(source) as f: outbound = json.load(f)
+        if outbound.get("type") != "socks" or network not in ("tcp", "both"): raise ValueError("出口格式无效")
+        outbound["tag"] = tag
+        if network == "tcp": outbound["network"] = "tcp"
+        config["outbounds"] = outbounds + [outbound]
+    elif action in ("bind", "unbind", "prune"):
+        tag = args[0]
+        if action != "prune":
+            selected = [i for i in config.get("inbounds", []) if i.get("tag") == tag]
+            if len(selected) != 1 or selected[0].get("type") not in ("vless", "hysteria2", "anytls"):
+                raise ValueError("只能绑定唯一的 VLESS、Hy2 或 AnyTLS 入站")
+        remaining = [r for r in rules if not (owned(r) and r["inbound"] == [tag])]
+        if action == "bind":
+            outbound = args[1]
+            if outbound not in managed: raise ValueError("请选择本脚本导入的 SOCKS5 出口")
+            # Final routing action: unavailable SOCKS/unsupported UDP must fail, not fall back to direct.
+            update_rules([dict(inbound=[tag], action="route", outbound=outbound)] + remaining)
+        elif remaining != rules:
+            update_rules(remaining)
+    elif action == "remove":
+        tag = args[0]
+        if tag not in managed: raise ValueError("不是本脚本管理的 SOCKS5 出口")
+        remaining = [o for o in outbounds if o.get("tag") != tag]
+        check = dict(config, outbounds=remaining)
+        if references(check, tag): raise ValueError("出口仍被入站、路由、DNS 或其他出站引用，请先解绑或移除引用")
+        config["outbounds"] = remaining
+    else: raise ValueError("未知出口操作")
+    sys.stdout.write(original if config == json.loads(original) else json.dumps(config, ensure_ascii=False, indent=2) + "\n")
+except Exception as error:
+    # Do not print arbitrary JSON/parser errors: they could contain credentials.
+    message = str(error) if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else "配置处理失败"
+    print(message, file=sys.stderr)
+    sys.exit(1)
+PYSOCKS
+}
+
+socks_apply(){
+  local tmp
+  tmp=$(mktemp "$CONFIG_DIR/.candidate.XXXXXX") || return 1
+  socks_config "$@" > "$tmp" || { rm -f "$tmp"; return 1; }
+  if cmp -s "$tmp" "$CONFIG_FILE"; then rm -f "$tmp"; green "出口设置未变化，无需重启"; return 0; fi
+  backup_config || { rm -f "$tmp"; return 1; }
+  yellow "应用出口设置会短暂重启 sing-box；SOCKS5 不可用时不会自动改走直连。"
+  apply_config "$tmp"
+}
+
+socks_pick_tag(){
+  local kind="$1" list choice count i=0 row
+  if [ "$kind" = inbound ]; then
+    list=$(jq '[.inbounds[]? | select(.type == "vless" or .type == "hysteria2" or .type == "anytls") | {tag,type}]' "$CONFIG_FILE") || return 1
+  else
+    list=$(jq '[.outbounds[]? | select(.type == "socks" and ((.tag // "") | startswith("sb-socks-"))) | {tag,type}]' "$CONFIG_FILE") || return 1
+  fi
+  count=$(jq length <<< "$list") || return 1
+  [ "$count" -gt 0 ] || { yellow "没有可选项目，请先添加入站或导入出口" >&2; return 1; }
+  while IFS= read -r row; do
+    i=$((i+1)); printf '%s. %s\n' "$i" "$row" >&2
+  done < <(jq -r '.[] | [.tag,.type] | @tsv' <<< "$list")
+  echo '0. 取消' >&2
+  while true; do
+    read -rp "请选择编号: " choice || return 1
+    if [[ "$choice" =~ ^[0-9]{1,9}$ ]]; then
+      i=$((10#$choice))
+      [ "$i" -ne 0 ] || return 1
+      if [ "$i" -le "$count" ]; then jq -er --argjson i "$i" '.[$i-1].tag' <<< "$list"; return; fi
+    fi
+    red "请输入列表中的编号" >&2
+  done
+}
+
+socks_import() (
+  prepare_runtime || return 1
+  command -v python3 >/dev/null || { red "请先初始化依赖安装 Python 3"; return 1; }
+  local uri tag mode source
+  source=$(mktemp "$WORK_DIR/.socks-import.XXXXXX") || return 1
+  trap 'rm -f "$source"' EXIT
+  read -rsp "粘贴 SOCKS5 链接（隐藏输入）: " uri || return 1
+  echo
+  printf '%s' "$uri" | socks_uri_parse > "$source" || return 1
+  unset uri
+  read -rp "出口名称，例如 us（字母、数字、点、横线、下划线）: " tag || return 1
+  valid_node_tag "$tag" || { red "出口名称格式无效"; return 1; }
+  echo "1. 仅 TCP（默认）  2. TCP+UDP（需上游支持 UDP ASSOCIATE）"
+  read -rp "上游支持的流量类型 [默认 1]: " mode || return 1
+  case "${mode:-1}" in 1) mode=tcp ;; 2) mode=both ;; *) return 1 ;; esac
+  socks_apply import "sb-socks-$tag" "$source" "$mode" || return 1
+  green "出口已导入；请在出口管理中选择绑定入站。未修改其他节点出口。"
+)
+
+socks_manage_action(){
+  local action="$1" inbound outbound confirm
+  prepare_runtime || return 1
+  command -v python3 >/dev/null || { red "请先初始化依赖安装 Python 3"; return 1; }
+  case "$action" in
+    bind)
+      inbound=$(socks_pick_tag inbound) || return 0
+      outbound=$(socks_pick_tag outbound) || return 0
+      printf '将 %s 绑定到 %s\n' "$inbound" "$outbound"
+      yellow "绑定优先于此入站已有的细分路由；其他入站不变。"
+      read -rp "确认？输入 y: " confirm || return 0
+      [ "$confirm" = y ] || return 0
+      socks_apply bind "$inbound" "$outbound" ;;
+    unbind)
+      inbound=$(socks_pick_tag inbound) || return 0
+      read -rp "解绑后恢复原路由（可能直连），确认？输入 y: " confirm || return 0
+      [ "$confirm" = y ] || return 0
+      socks_apply unbind "$inbound" ;;
+    remove)
+      outbound=$(socks_pick_tag outbound) || return 0
+      read -rp "确认删除该出口？输入 y: " confirm || return 0
+      [ "$confirm" = y ] || return 0
+      socks_apply remove "$outbound" ;;
+    view) socks_config view ;;
+  esac
+}
+
+socks_menu(){
+  local choice
+  while true; do
+    clear_menu
+    echo "SOCKS5 出口管理"
+    echo "1. 导入 SOCKS5 出口链接"
+    echo "2. 绑定入站到 SOCKS5 出口"
+    echo "3. 解绑入站（恢复原路由）"
+    echo "4. 查看出口及绑定（隐藏账号密码）"
+    echo "5. 删除未使用的出口"
+    echo "0. 返回"
+    read -rp "请选择: " choice || return 0
+    case "$choice" in
+      1) retry_menu_action run_locked socks_import ;;
+      2) run_menu_action run_locked socks_manage_action bind; pause ;;
+      3) run_menu_action run_locked socks_manage_action unbind; pause ;;
+      4) run_menu_action socks_manage_action view; pause ;;
+      5) run_menu_action run_locked socks_manage_action remove; pause ;;
+      0) return 0 ;;
+    esac
+  done
+}
+
 delete_inbound(){
   prepare_runtime || return
   local entries count choice index selected tag confirm checksum current_checksum row domain port network
@@ -2021,7 +2235,7 @@ delete_inbound(){
   fi
   local tmp
   tmp=$(mktemp "$CONFIG_DIR/.candidate.XXXXXX")
-  if ! jq --arg tag "$tag" '.inbounds = [.inbounds[] | select(.tag != $tag)]' "$CONFIG_FILE" > "$tmp"; then
+  if ! socks_config prune "$tag" | jq --arg tag "$tag" '.inbounds = [.inbounds[] | select(.tag != $tag)]' > "$tmp"; then
     rm -f "$tmp"
     return 1
   fi
@@ -2033,7 +2247,7 @@ delete_inbound(){
 shared_delete_node(){
   local tag="$1" state="$CONFIG_DIR/.shared-443" tmp
   tmp=$(mktemp "$CONFIG_DIR/.candidate.XXXXXX") || return 1
-  jq --arg tag "$tag" '.inbounds |= map(select(.tag != $tag))' "$CONFIG_FILE" > "$tmp" || return 1
+  socks_config prune "$tag" | jq --arg tag "$tag" '.inbounds |= map(select(.tag != $tag))' > "$tmp" || return 1
   apply_config "$tmp" || return 1
   tmp=$(mktemp "$CONFIG_DIR/.gateway-state.XXXXXX") || return 1
   jq --arg tag "$tag" '.domains |= with_entries(
@@ -2309,6 +2523,7 @@ add_config_menu(){
     echo "3. 添加 AnyTLS 入站"
     echo "4. 添加 Door 转发入站"
     echo "5. 共享 443 / 网站管理"
+    echo "6. SOCKS5 出口管理"
     echo "0. 返回主菜单"
     echo "======================================"
     read -rp "请选择: " a || return 0
@@ -2319,6 +2534,7 @@ add_config_menu(){
       3) retry_menu_action run_locked add_anytls ;;
       4) retry_menu_action run_locked add_door ;;
       5) shared_gateway_menu ;;
+      6) socks_menu ;;
       0) break ;;
       *) red "无效选择"; pause ;;
     esac
